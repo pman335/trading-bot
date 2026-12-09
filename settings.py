@@ -31,3 +31,7 @@ MAX_OPEN_POSITIONS = 3
 
 # If the bot loses this many dollars in one day, it stops buying until tomorrow.
 MAX_DAILY_LOSS = 10
+
+# Phone notifications via the free ntfy app (ntfy.sh). Subscribe to this
+# topic in the app. Set to "" to turn notifications off.
+NTFY_TOPIC = "tradingbot-7173a30093c3"
