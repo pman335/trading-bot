@@ -95,7 +95,7 @@ def get_account_id(trade):
     return accounts[0]["account_id"]
 
 
-def get_prices(data_client):
+def get_prices(data_client, fresh_only=True):
     from webull.data.common.category import Category
     res = data_client.market_data.get_snapshot(",".join(settings.SYMBOLS), Category.US_STOCK.name)
     if res.status_code != 200:
@@ -111,7 +111,7 @@ def get_prices(data_client):
             continue
         # Ignore stale quotes (e.g. market holiday): last trade must be within 20 minutes.
         last = r.get("last_trade_time")
-        if last and time.time() * 1000 - float(last) > 20 * 60 * 1000:
+        if fresh_only and last and time.time() * 1000 - float(last) > 20 * 60 * 1000:
             continue
         out[r["symbol"]] = {"price": price, "pre_close": prev}
     return out
@@ -149,7 +149,24 @@ def shares_for(price):
 
 
 # ---------------------------------------------------------------- main
+def check_connection():
+    """Connects and reads data only. Never places orders."""
+    trade, data_client = make_clients()
+    account_id = str(get_account_id(trade))
+    log(f"OK: connected to Webull ({settings.MODE}), account ending ...{account_id[-4:]}")
+    res = trade.account_v2.get_account_balance(account_id)
+    log(f"Balance call: HTTP {res.status_code}")
+    prices = get_prices(data_client, fresh_only=False)
+    if prices:
+        log("OK: prices " + ", ".join(f"{s} ${v['price']:.2f}" for s, v in prices.items()))
+    else:
+        log("WARNING: connected, but no prices came back.")
+
+
 def main():
+    if os.environ.get("CHECK_ONLY") == "1":
+        check_connection()
+        return
     if not settings.BOT_ENABLED:
         log("BOT_ENABLED is False in settings.py. Doing nothing.")
         return
