@@ -1,0 +1,222 @@
+"""
+Dip-buying bot for Webull (official OpenAPI).
+
+Each run (GitHub Actions starts it every 15 minutes on weekdays):
+  1. Checks the US market is open.
+  2. Gets current prices for SYMBOLS.
+  3. Sells any position that hit take-profit or stop-loss.
+  4. Buys stocks that dropped DIP_PERCENT or more today (within the limits in settings.py).
+  5. Saves what it holds to state.json and logs every trade to trades.csv.
+
+Keys come from environment variables (GitHub Secrets), never from this file:
+  WEBULL_APP_KEY, WEBULL_APP_SECRET
+"""
+
+import csv
+import json
+import math
+import os
+import sys
+import time
+import uuid
+from datetime import datetime, time as dtime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import settings
+
+STATE_FILE = Path(__file__).parent / "state.json"
+TRADES_FILE = Path(__file__).parent / "trades.csv"
+NY = ZoneInfo("America/New_York")
+SANDBOX_HOST = "api.sandbox.webull.com"
+
+
+def log(msg):
+    print(f"[{datetime.now(NY):%Y-%m-%d %H:%M:%S} ET] {msg}", flush=True)
+
+
+# ---------------------------------------------------------------- state
+def load_state():
+    if STATE_FILE.exists():
+        return json.loads(STATE_FILE.read_text())
+    return {"positions": {}, "day": "", "realized_today": 0.0}
+
+
+def save_state(state):
+    STATE_FILE.write_text(json.dumps(state, indent=2) + "\n")
+
+
+def record_trade(side, symbol, qty, price, note=""):
+    new = not TRADES_FILE.exists()
+    with TRADES_FILE.open("a", newline="") as f:
+        w = csv.writer(f)
+        if new:
+            w.writerow(["time_et", "mode", "side", "symbol", "quantity", "approx_price", "approx_value", "note"])
+        w.writerow([f"{datetime.now(NY):%Y-%m-%d %H:%M}", settings.MODE, side, symbol,
+                    qty, f"{price:.2f}", f"{float(qty) * price:.2f}", note])
+
+
+# ---------------------------------------------------------------- market hours
+def market_open_now():
+    now = datetime.now(NY)
+    if now.weekday() >= 5:
+        return False
+    # Skip the first and last 15 minutes, when prices jump around most.
+    return dtime(9, 45) <= now.time() <= dtime(15, 45)
+
+
+# ---------------------------------------------------------------- webull
+def make_clients():
+    from webull.core.client import ApiClient
+    from webull.trade.trade_client import TradeClient
+    from webull.data.data_client import DataClient
+
+    key = os.environ.get("WEBULL_APP_KEY")
+    secret = os.environ.get("WEBULL_APP_SECRET")
+    if not key or not secret:
+        sys.exit("Missing WEBULL_APP_KEY / WEBULL_APP_SECRET. Add them as GitHub Secrets.")
+
+    api = ApiClient(key, secret, "us")
+    if settings.MODE == "paper":
+        api.add_endpoint("us", SANDBOX_HOST)
+    elif settings.MODE != "live":
+        sys.exit('MODE in settings.py must be "paper" or "live".')
+    return TradeClient(api), DataClient(api)
+
+
+def get_account_id(trade):
+    res = trade.account_v2.get_account_list()
+    if res.status_code != 200:
+        sys.exit(f"Could not read account list: {res.status_code} {res.text}")
+    data = res.json()
+    accounts = data if isinstance(data, list) else data.get("data") or data.get("accounts") or []
+    if not accounts:
+        sys.exit(f"No accounts returned: {data}")
+    return accounts[0]["account_id"]
+
+
+def get_prices(data_client):
+    from webull.data.common.category import Category
+    res = data_client.market_data.get_snapshot(",".join(settings.SYMBOLS), Category.US_STOCK.name)
+    if res.status_code != 200:
+        sys.exit(f"Could not get prices: {res.status_code} {res.text}")
+    rows = res.json()
+    if isinstance(rows, dict):
+        rows = rows.get("data") or []
+    out = {}
+    for r in rows:
+        try:
+            price, prev = float(r["price"]), float(r["pre_close"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        # Ignore stale quotes (e.g. market holiday): last trade must be within 20 minutes.
+        last = r.get("last_trade_time")
+        if last and time.time() * 1000 - float(last) > 20 * 60 * 1000:
+            continue
+        out[r["symbol"]] = {"price": price, "pre_close": prev}
+    return out
+
+
+def place_market_order(trade, account_id, symbol, side, qty):
+    order = {
+        "client_order_id": uuid.uuid4().hex,
+        "combo_type": "NORMAL",
+        "symbol": symbol,
+        "instrument_type": "EQUITY",
+        "market": "US",
+        "order_type": "MARKET",
+        "quantity": str(qty),
+        "side": side,
+        "time_in_force": "DAY",
+        "support_trading_session": "CORE",
+        "entrust_type": "QTY",
+    }
+    res = trade.order_v2.place_order(account_id, [order])
+    if res.status_code == 200:
+        log(f"{side} {qty} {symbol}: order accepted {res.json()}")
+        return True
+    log(f"{side} {qty} {symbol}: order REJECTED {res.status_code} {res.text}")
+    return False
+
+
+def shares_for(price):
+    """How many shares $MAX_PER_TRADE buys. Webull fractional orders must be <= 1 share and >= $5."""
+    budget = float(settings.MAX_PER_TRADE)
+    if price > budget:
+        qty = math.floor(budget / price * 100000) / 100000  # fraction of a share
+        return qty if qty * price >= 5 else 0
+    return math.floor(budget / price)  # whole shares
+
+
+# ---------------------------------------------------------------- main
+def main():
+    if not settings.BOT_ENABLED:
+        log("BOT_ENABLED is False in settings.py. Doing nothing.")
+        return
+    if not market_open_now():
+        log("Market closed (or first/last 15 min). Nothing to do.")
+        return
+
+    state = load_state()
+    today = datetime.now(NY).strftime("%Y-%m-%d")
+    if state.get("day") != today:
+        state["day"], state["realized_today"], state["sold_today"] = today, 0.0, []
+    state.setdefault("sold_today", [])
+
+    trade, data_client = make_clients()
+    account_id = get_account_id(trade)
+    prices = get_prices(data_client)
+    if not prices:
+        log("No fresh prices (holiday or data issue). Nothing to do.")
+        save_state(state)
+        return
+
+    positions = state["positions"]
+
+    # 1) SELL: take profit or stop loss
+    for symbol, pos in list(positions.items()):
+        q = prices.get(symbol)
+        if not q:
+            continue
+        change = (q["price"] - pos["entry_price"]) / pos["entry_price"] * 100
+        reason = None
+        if change >= settings.TAKE_PROFIT_PERCENT:
+            reason = f"take profit {change:+.2f}%"
+        elif change <= -settings.STOP_LOSS_PERCENT:
+            reason = f"stop loss {change:+.2f}%"
+        if reason and place_market_order(trade, account_id, symbol, "SELL", pos["qty"]):
+            pnl = (q["price"] - pos["entry_price"]) * float(pos["qty"])
+            state["realized_today"] += pnl
+            record_trade("SELL", symbol, pos["qty"], q["price"], f"{reason}, P&L ~${pnl:.2f}")
+            del positions[symbol]
+            state["sold_today"].append(symbol)
+
+    # 2) BUY: dips
+    if state["realized_today"] <= -abs(settings.MAX_DAILY_LOSS):
+        log(f"Daily loss limit hit (${state['realized_today']:.2f}). No new buys today.")
+    else:
+        for symbol in settings.SYMBOLS:
+            if symbol in positions or symbol in state["sold_today"] or len(positions) >= settings.MAX_OPEN_POSITIONS:
+                continue
+            q = prices.get(symbol)
+            if not q:
+                continue
+            day_change = (q["price"] - q["pre_close"]) / q["pre_close"] * 100
+            if day_change > -settings.DIP_PERCENT:
+                continue
+            qty = shares_for(q["price"])
+            if not qty:
+                log(f"{symbol} is down {day_change:.2f}% but ${settings.MAX_PER_TRADE} can't buy a valid amount.")
+                continue
+            if place_market_order(trade, account_id, symbol, "BUY", qty):
+                positions[symbol] = {"qty": qty, "entry_price": q["price"], "bought": today}
+                record_trade("BUY", symbol, qty, q["price"], f"dip {day_change:.2f}%")
+
+    save_state(state)
+    summary = ", ".join(f"{s} {(v['price'] - v['pre_close']) / v['pre_close'] * 100:+.2f}%" for s, v in prices.items())
+    log(f"Checked: {summary}")
+    log(f"Holding: {list(positions) or 'nothing'} | realized today ~${state['realized_today']:.2f}")
+
+
+if __name__ == "__main__":
+    main()
