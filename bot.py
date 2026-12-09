@@ -35,6 +35,25 @@ def log(msg):
     print(f"[{datetime.now(NY):%Y-%m-%d %H:%M:%S} ET] {msg}", flush=True)
 
 
+def notify(title, message, tags=""):
+    """Push a phone notification through ntfy.sh. Never stops the bot if it fails."""
+    topic = getattr(settings, "NTFY_TOPIC", "")
+    if not topic:
+        return
+    import urllib.request
+    prefix = "" if settings.MODE == "live" else "[PAPER] "
+    req = urllib.request.Request(
+        f"https://ntfy.sh/{topic}",
+        data=message.encode("utf-8"),
+        headers={"Title": prefix + title, "Tags": tags},
+        method="POST",
+    )
+    try:
+        urllib.request.urlopen(req, timeout=10)
+    except Exception as e:
+        log(f"Notification failed (trading continues): {e}")
+
+
 # ---------------------------------------------------------------- state
 def load_state():
     if STATE_FILE.exists():
@@ -161,6 +180,7 @@ def check_connection():
         log("OK: prices " + ", ".join(f"{s} ${v['price']:.2f}" for s, v in prices.items()))
     else:
         log("WARNING: connected, but no prices came back.")
+    notify("Trading bot connected", "Test notification: your bot can reach Webull and send alerts.", "white_check_mark")
 
 
 def main():
@@ -177,7 +197,7 @@ def main():
     state = load_state()
     today = datetime.now(NY).strftime("%Y-%m-%d")
     if state.get("day") != today:
-        state["day"], state["realized_today"], state["sold_today"] = today, 0.0, []
+        state["day"], state["realized_today"], state["sold_today"], state["limit_alerted"] = today, 0.0, [], False
     state.setdefault("sold_today", [])
 
     trade, data_client = make_clients()
@@ -205,12 +225,23 @@ def main():
             pnl = (q["price"] - pos["entry_price"]) * float(pos["qty"])
             state["realized_today"] += pnl
             record_trade("SELL", symbol, pos["qty"], q["price"], f"{reason}, P&L ~${pnl:.2f}")
+            won = pnl >= 0
+            notify(
+                f"Closed {symbol}: {'PROFIT' if won else 'LOSS'} {'+' if won else '-'}${abs(pnl):.2f}",
+                f"Sold {pos['qty']} {symbol} at ~${q['price']:.2f} (bought at ${pos['entry_price']:.2f}).\n"
+                f"Result: {change:+.2f}% ({'take profit' if won else 'stop loss'}).\n"
+                f"Today's total: ${state['realized_today']:+.2f}",
+                "white_check_mark,moneybag" if won else "x,chart_with_downwards_trend",
+            )
             del positions[symbol]
             state["sold_today"].append(symbol)
 
     # 2) BUY: dips
     if state["realized_today"] <= -abs(settings.MAX_DAILY_LOSS):
         log(f"Daily loss limit hit (${state['realized_today']:.2f}). No new buys today.")
+        if not state.get("limit_alerted"):
+            notify("Daily loss limit hit", f"Down ${abs(state['realized_today']):.2f} today. No new buys until tomorrow.", "warning")
+            state["limit_alerted"] = True
     else:
         for symbol in settings.SYMBOLS:
             if symbol in positions or symbol in state["sold_today"] or len(positions) >= settings.MAX_OPEN_POSITIONS:
@@ -228,6 +259,13 @@ def main():
             if place_market_order(trade, account_id, symbol, "BUY", qty):
                 positions[symbol] = {"qty": qty, "entry_price": q["price"], "bought": today}
                 record_trade("BUY", symbol, qty, q["price"], f"dip {day_change:.2f}%")
+                notify(
+                    f"Opened {symbol}: bought ~${float(qty) * q['price']:.2f}",
+                    f"Bought {qty} {symbol} at ~${q['price']:.2f} ({day_change:.2f}% today).\n"
+                    f"Sells at ${q['price'] * (1 + settings.TAKE_PROFIT_PERCENT / 100):.2f} (profit) "
+                    f"or ${q['price'] * (1 - settings.STOP_LOSS_PERCENT / 100):.2f} (stop loss).",
+                    "shopping_cart",
+                )
 
     save_state(state)
     summary = ", ".join(f"{s} {(v['price'] - v['pre_close']) / v['pre_close'] * 100:+.2f}%" for s, v in prices.items())
