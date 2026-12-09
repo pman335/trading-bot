@@ -5,7 +5,12 @@ on:
     # Every 15 minutes, Mon-Fri, 13:00-21:59 UTC. The bot itself checks
     # New York market hours, so daylight-saving changes don't matter.
     - cron: "*/15 13-21 * * 1-5"
-  workflow_dispatch: {}   # lets you click "Run workflow" to test it by hand
+  workflow_dispatch:      # lets you click "Run workflow" by hand
+    inputs:
+      check_only:
+        description: "Connection check only (no trades)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write         # so it can save state.json and trades.csv
@@ -32,6 +37,7 @@ jobs:
         env:
           WEBULL_APP_KEY: ${{ secrets.WEBULL_APP_KEY }}
           WEBULL_APP_SECRET: ${{ secrets.WEBULL_APP_SECRET }}
+          CHECK_ONLY: ${{ inputs.check_only && '1' || '0' }}
         run: python bot.py
 
       - name: Save state and trade log
