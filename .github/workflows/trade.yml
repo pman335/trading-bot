@@ -1,0 +1,43 @@
+name: Trading bot
+
+on:
+  schedule:
+    # Every 15 minutes, Mon-Fri, 13:00-21:59 UTC. The bot itself checks
+    # New York market hours, so daylight-saving changes don't matter.
+    - cron: "*/15 13-21 * * 1-5"
+  workflow_dispatch: {}   # lets you click "Run workflow" to test it by hand
+
+permissions:
+  contents: write         # so it can save state.json and trades.csv
+
+concurrency:
+  group: trading-bot
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: pip install -r requirements.txt
+
+      - name: Run bot
+        env:
+          WEBULL_APP_KEY: ${{ secrets.WEBULL_APP_KEY }}
+          WEBULL_APP_SECRET: ${{ secrets.WEBULL_APP_SECRET }}
+        run: python bot.py
+
+      - name: Save state and trade log
+        run: |
+          git config user.name "trading-bot"
+          git config user.email "trading-bot@users.noreply.github.com"
+          git add state.json
+          if [ -f trades.csv ]; then git add trades.csv; fi
+          git diff --cached --quiet || (git commit -m "Bot update $(date -u +%F' '%H:%M)" && git push)
