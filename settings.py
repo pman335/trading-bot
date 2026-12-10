@@ -42,6 +42,8 @@ MAX_OPEN_POSITIONS = 3
 # If the bot loses this many dollars in one day, it stops buying until tomorrow.
 MAX_DAILY_LOSS = 10
 
-# Phone notifications via the free ntfy app (ntfy.sh). Subscribe to this
-# topic in the app. Set to "" to turn notifications off.
-NTFY_TOPIC = "tradingbot-7173a30093c3"
+# Phone notifications via the free ntfy app (ntfy.sh).
+# The topic name is stored as a hidden GitHub secret called NTFY_TOPIC
+# (Settings > Secrets and variables > Actions), so nobody can see it.
+# Leave this empty. To turn notifications off, delete that secret.
+NTFY_TOPIC = ""
