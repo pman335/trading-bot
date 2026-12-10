@@ -46,6 +46,7 @@ jobs:
         env:
           WEBULL_APP_KEY: ${{ secrets.WEBULL_APP_KEY }}
           WEBULL_APP_SECRET: ${{ secrets.WEBULL_APP_SECRET }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           CHECK_ONLY: ${{ inputs.check_only && '1' || '0' }}
           BACKTEST: ${{ inputs.backtest && '1' || '0' }}
           LOOP: ${{ github.event_name == 'schedule' && '1' || '0' }}
