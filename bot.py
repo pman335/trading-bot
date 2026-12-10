@@ -112,7 +112,18 @@ def get_account_id(trade):
     accounts = data if isinstance(data, list) else data.get("data") or data.get("accounts") or []
     if not accounts:
         sys.exit(f"No accounts returned: {data}")
-    return accounts[0]["account_id"]
+    # Use the stock account. Never futures, crypto or event-contract accounts.
+    for wanted in ("INDIVIDUAL_CASH", "INDIVIDUAL_MARGIN"):
+        for a in accounts:
+            if str(a.get("account_class", "")).upper() == wanted:
+                return a["account_id"]
+    bad = ("FUTURE", "CRYPTO", "EVENT")
+    for a in accounts:
+        tag = f"{a.get('account_class', '')} {a.get('account_label', '')}".upper()
+        if not any(b in tag for b in bad):
+            return a["account_id"]
+    sys.exit("No stock trading account found. Accounts: "
+             + ", ".join(str(a.get("account_class") or a.get("account_label")) for a in accounts))
 
 
 def get_prices(data_client, fresh_only=True, symbols=None):
@@ -152,7 +163,12 @@ def place_market_order(trade, account_id, symbol, side, qty):
         "support_trading_session": "CORE",
         "entrust_type": "QTY",
     }
-    res = trade.order_v2.place_order(account_id, [order])
+    try:
+        res = trade.order_v2.place_order(account_id, [order])
+    except Exception as e:  # Webull's SDK raises on rejected orders
+        log(f"{side} {qty} {symbol}: order REJECTED {e}")
+        notify(f"Order rejected: {side} {symbol}", str(e)[:300], "warning")
+        return False
     if res.status_code == 200:
         log(f"{side} {qty} {symbol}: order accepted {res.json()}")
         return True
@@ -173,8 +189,12 @@ def shares_for(price):
 def check_connection():
     """Connects and reads data only. Never places orders."""
     trade, data_client = make_clients()
+    res = trade.account_v2.get_account_list()
+    data = res.json() if res.status_code == 200 else []
+    accts = data if isinstance(data, list) else data.get("data") or data.get("accounts") or []
+    log("Accounts found: " + ", ".join(f"{a.get('account_class')} (...{str(a.get('account_id'))[-4:]})" for a in accts))
     account_id = str(get_account_id(trade))
-    log(f"OK: connected to Webull ({settings.MODE}), account ending ...{account_id[-4:]}")
+    log(f"OK: connected to Webull ({settings.MODE}), trading with account ending ...{account_id[-4:]}")
     res = trade.account_v2.get_account_balance(account_id)
     log(f"Balance call: HTTP {res.status_code}")
     prices = get_prices(data_client, fresh_only=False)
