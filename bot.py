@@ -38,7 +38,8 @@ def log(msg):
 
 def notify(title, message, tags=""):
     """Push a phone notification through ntfy.sh. Never stops the bot if it fails."""
-    topic = getattr(settings, "NTFY_TOPIC", "")
+    # Topic comes from the hidden GitHub secret NTFY_TOPIC (keeps it private in a public repo).
+    topic = os.environ.get("NTFY_TOPIC") or getattr(settings, "NTFY_TOPIC", "")
     if not topic:
         return
     import urllib.request
