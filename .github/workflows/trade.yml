@@ -2,10 +2,13 @@ name: Trading bot
 
 on:
   schedule:
-    # Every 15 minutes, Mon-Fri, 13:00-21:59 UTC. The bot itself checks
-    # New York market hours, so daylight-saving changes don't matter.
-    - cron: "*/15 13-21 * * 1-5"
-  workflow_dispatch:      # lets you click "Run workflow" by hand
+    # Morning start. The run stays on and checks every 15 minutes all day
+    # (all-day mode), so a late start only skips the first few checks.
+    - cron: "30 13 * * 1-5"
+    # Backup starts every hour. If a run is already going, the backup waits
+    # in line and takes over when that run reaches GitHub's 6-hour limit.
+    - cron: "5 14-20 * * 1-5"
+  workflow_dispatch:      # lets you click "Run workflow" by hand (one check)
     inputs:
       check_only:
         description: "Connection check only (no trades)"
@@ -26,9 +29,11 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main   # always start from the newest saved state
 
       - uses: actions/setup-python@v5
         with:
@@ -43,6 +48,7 @@ jobs:
           WEBULL_APP_SECRET: ${{ secrets.WEBULL_APP_SECRET }}
           CHECK_ONLY: ${{ inputs.check_only && '1' || '0' }}
           BACKTEST: ${{ inputs.backtest && '1' || '0' }}
+          LOOP: ${{ github.event_name == 'schedule' && '1' || '0' }}
         run: python bot.py
 
       - name: Save state and trade log
@@ -51,4 +57,4 @@ jobs:
           git config user.email "trading-bot@users.noreply.github.com"
           git add state.json
           if [ -f trades.csv ]; then git add trades.csv; fi
-          git diff --cached --quiet || (git commit -m "Bot update $(date -u +%F' '%H:%M)" && git push)
+          git diff --cached --quiet || (git commit -m "Bot update $(date -u +%F' '%H:%M)" && git pull --rebase origin main && git push)
