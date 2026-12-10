@@ -56,6 +56,19 @@ def notify(title, message, tags=""):
 
 
 # ---------------------------------------------------------------- state
+def sync_latest():
+    """Pull the newest saved state. Two timers can start runs, and a queued run
+    may begin from an older copy of the repo; this stops it from double-buying."""
+    import subprocess
+    try:
+        out = subprocess.run(["git", "pull", "--ff-only", "origin", "main"],
+                             cwd=Path(__file__).parent, capture_output=True, text=True, timeout=60)
+        if out.returncode != 0:
+            log(f"Note: could not refresh saved state ({out.stderr.strip()[:200]})")
+    except Exception as e:
+        log(f"Note: could not refresh saved state ({e})")
+
+
 def load_state():
     if STATE_FILE.exists():
         return json.loads(STATE_FILE.read_text())
@@ -240,10 +253,66 @@ def main():
     if not settings.BOT_ENABLED:
         log("BOT_ENABLED is False in settings.py. Doing nothing.")
         return
+    if os.environ.get("LOOP") == "1":
+        run_all_day()
+        return
     if not market_open_now():
         log("Market closed (or first/last 15 min). Nothing to do.")
         return
+    trade_cycle()
 
+
+def save_and_push(message):
+    """Commit state.json / trades.csv right away (used by all-day mode)."""
+    import subprocess
+    here = Path(__file__).parent
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=here, capture_output=True, text=True, timeout=60)
+    git("config", "user.name", "trading-bot")
+    git("config", "user.email", "trading-bot@users.noreply.github.com")
+    git("add", "state.json")
+    if TRADES_FILE.exists():
+        git("add", "trades.csv")
+    if git("diff", "--cached", "--quiet").returncode == 0:
+        return
+    git("commit", "-m", message)
+    if git("push").returncode != 0:
+        git("pull", "--rebase", "origin", "main")
+        if git("push").returncode != 0:
+            log("Note: could not save state to GitHub this round; will retry next round.")
+
+
+def run_all_day():
+    """Stay on and check every 15 minutes until the market closes.
+    GitHub's timer often starts late, so one run covers the rest of the day.
+    A run stops itself before GitHub's 6-hour limit; a queued backup run takes over."""
+    started = time.time()
+    max_seconds = 5 * 3600 + 40 * 60
+    log("All-day mode: checking every 15 minutes until 3:45 PM ET.")
+    while True:
+        now = datetime.now(NY)
+        if now.weekday() >= 5 or now.time() > dtime(15, 46):
+            log("Market day is over. Stopping.")
+            break
+        if time.time() - started > max_seconds:
+            log("Near GitHub's time limit. Handing over to the next run.")
+            break
+        if market_open_now():
+            try:
+                trade_cycle()
+            except SystemExit as e:
+                log(f"Round skipped: {e}")
+            except Exception as e:
+                log(f"Round failed (will try again next round): {e!r}")
+            save_and_push(f"Bot update {datetime.now(NY):%Y-%m-%d %H:%M} ET")
+        now = datetime.now(NY)
+        wait = (15 - now.minute % 15) * 60 - now.second
+        time.sleep(max(60, wait))
+
+
+def trade_cycle():
+    """One round: sell what hit its target, then buy dips that pass the filters."""
+    sync_latest()
     state = load_state()
     today = datetime.now(NY).strftime("%Y-%m-%d")
     if state.get("day") != today:
