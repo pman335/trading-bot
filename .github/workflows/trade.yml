@@ -11,6 +11,10 @@ on:
         description: "Connection check only (no trades)"
         type: boolean
         default: false
+      backtest:
+        description: "Backtest the rules on past prices (no trades)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write         # so it can save state.json and trades.csv
@@ -38,6 +42,7 @@ jobs:
           WEBULL_APP_KEY: ${{ secrets.WEBULL_APP_KEY }}
           WEBULL_APP_SECRET: ${{ secrets.WEBULL_APP_SECRET }}
           CHECK_ONLY: ${{ inputs.check_only && '1' || '0' }}
+          BACKTEST: ${{ inputs.backtest && '1' || '0' }}
         run: python bot.py
 
       - name: Save state and trade log
