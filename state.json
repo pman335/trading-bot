@@ -1,5 +1,7 @@
 {
   "positions": {},
-  "day": "",
-  "realized_today": 0.0
+  "day": "2026-12-10",
+  "realized_today": 0.0,
+  "sold_today": [],
+  "limit_alerted": false
 }
