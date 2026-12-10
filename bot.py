@@ -24,6 +24,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import settings
+import strategy
 
 STATE_FILE = Path(__file__).parent / "state.json"
 TRADES_FILE = Path(__file__).parent / "trades.csv"
@@ -114,9 +115,10 @@ def get_account_id(trade):
     return accounts[0]["account_id"]
 
 
-def get_prices(data_client, fresh_only=True):
+def get_prices(data_client, fresh_only=True, symbols=None):
     from webull.data.common.category import Category
-    res = data_client.market_data.get_snapshot(",".join(settings.SYMBOLS), Category.US_STOCK.name)
+    symbols = symbols or settings.SYMBOLS
+    res = data_client.market_data.get_snapshot(",".join(symbols), Category.US_STOCK.name)
     if res.status_code != 200:
         sys.exit(f"Could not get prices: {res.status_code} {res.text}")
     rows = res.json()
@@ -183,9 +185,37 @@ def check_connection():
     notify("Trading bot connected", "Test notification: your bot can reach Webull and send alerts.", "white_check_mark")
 
 
+def run_backtest():
+    """Tests the rules on past daily prices. Never places orders."""
+    _, data_client = make_clients()
+    syms = list(dict.fromkeys(settings.SYMBOLS + [strategy.MARKET_SYMBOL]))
+    bars = strategy.get_daily_bars(data_client, syms, count=1200)
+    for s in syms:
+        rows = bars.get(s, [])
+        log(f"{s}: {len(rows)} days of history" + (f" ({rows[0][0]} to {rows[-1][0]})" if rows else ""))
+    market = bars.get(strategy.MARKET_SYMBOL, [])
+    history = {s: bars[s] for s in settings.SYMBOLS if s in bars}
+    if not history or not market:
+        log("Backtest stopped: no price history came back.")
+        notify("Backtest failed", "No price history came back from Webull.", "warning")
+        return
+    lines = []
+    for label, filt in (("OLD rules (dip only)", False), ("NEW rules (with filters)", True)):
+        trades, open_pos = strategy.backtest(history, market, use_filters=filt)
+        line = strategy.summarize(trades, open_pos, label)
+        log(line)
+        lines.append(line)
+        for t in trades[-10:]:
+            log(f"   {t['buy_date']} -> {t['sell_date']} {t['symbol']} {t['pct']:+.2f}% (${t['pnl']:+.2f})")
+    notify("Backtest results", "\n".join(lines) + "\nPast results don't predict future ones.", "bar_chart")
+
+
 def main():
     if os.environ.get("CHECK_ONLY") == "1":
         check_connection()
+        return
+    if os.environ.get("BACKTEST") == "1":
+        run_backtest()
         return
     if not settings.BOT_ENABLED:
         log("BOT_ENABLED is False in settings.py. Doing nothing.")
@@ -202,7 +232,11 @@ def main():
 
     trade, data_client = make_clients()
     account_id = get_account_id(trade)
-    prices = get_prices(data_client)
+    watch = list(dict.fromkeys(settings.SYMBOLS + [strategy.MARKET_SYMBOL]))
+    all_prices = get_prices(data_client, symbols=watch)
+    mq = all_prices.get(strategy.MARKET_SYMBOL)
+    market_change = (mq["price"] - mq["pre_close"]) / mq["pre_close"] * 100 if mq else None
+    prices = {s: v for s, v in all_prices.items() if s in settings.SYMBOLS}
     if not prices:
         log("No fresh prices (holiday or data issue). Nothing to do.")
         save_state(state)
@@ -243,6 +277,7 @@ def main():
             notify("Daily loss limit hit", f"Down ${abs(state['realized_today']):.2f} today. No new buys until tomorrow.", "warning")
             state["limit_alerted"] = True
     else:
+        history = None  # daily closes, fetched only if something dips
         for symbol in settings.SYMBOLS:
             if symbol in positions or symbol in state["sold_today"] or len(positions) >= settings.MAX_OPEN_POSITIONS:
                 continue
@@ -252,16 +287,24 @@ def main():
             day_change = (q["price"] - q["pre_close"]) / q["pre_close"] * 100
             if day_change > -settings.DIP_PERCENT:
                 continue
+            if history is None:
+                history = strategy.get_daily_closes(data_client, settings.SYMBOLS)
+            closes = history.get(symbol, []) + [q["price"]]
+            ok, why = strategy.check_buy(day_change, closes, market_change)
+            if not ok:
+                log(f"{symbol} dipped {day_change:.2f}% but skipped: {'; '.join(why)}")
+                continue
             qty = shares_for(q["price"])
             if not qty:
                 log(f"{symbol} is down {day_change:.2f}% but ${settings.MAX_PER_TRADE} can't buy a valid amount.")
                 continue
             if place_market_order(trade, account_id, symbol, "BUY", qty):
                 positions[symbol] = {"qty": qty, "entry_price": q["price"], "bought": today}
-                record_trade("BUY", symbol, qty, q["price"], f"dip {day_change:.2f}%")
+                record_trade("BUY", symbol, qty, q["price"], f"dip {day_change:.2f}%; " + "; ".join(why))
                 notify(
                     f"Opened {symbol}: bought ~${float(qty) * q['price']:.2f}",
                     f"Bought {qty} {symbol} at ~${q['price']:.2f} ({day_change:.2f}% today).\n"
+                    f"Why: {', '.join(why) or 'dip'}.\n"
                     f"Sells at ${q['price'] * (1 + settings.TAKE_PROFIT_PERCENT / 100):.2f} (profit) "
                     f"or ${q['price'] * (1 - settings.STOP_LOSS_PERCENT / 100):.2f} (stop loss).",
                     "shopping_cart",
