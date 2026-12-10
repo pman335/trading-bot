@@ -20,6 +20,16 @@ MAX_PER_TRADE = 20
 # BUY when a stock is down at least this % from yesterday's close.
 DIP_PERCENT = 3.0
 
+# --- Extra buy filters (a dip is only bought if ALL of these agree) ---
+# Only buy stocks trading above their 200-day average (an uptrend).
+REQUIRE_UPTREND = True
+
+# Only buy when the 14-day RSI is below this (oversold). Set to None to turn off.
+RSI_MAX = 35
+
+# Don't buy anything on days SPY (the whole market) is down this % or more.
+MARKET_CRASH_PERCENT = 2.0
+
 # SELL when the position is up this % from what the bot paid (take profit).
 TAKE_PROFIT_PERCENT = 3.0
 
